@@ -599,10 +599,11 @@
       "application/wasm",
       "下载转码核心"
     );
-    const classWorkerURL = new URL("./vendor/814.ffmpeg.js", window.location.href).href;
 
     setProgress(22, "正在初始化本地转码核心...");
-    await ffmpeg.load({ coreURL, wasmURL, classWorkerURL });
+    // Do NOT pass classWorkerURL: omitting it lets ./vendor/ffmpeg.js spawn ./vendor/814.ffmpeg.js
+    // as a classic same-origin Worker where importScripts(coreURL) works natively on iOS Safari!
+    await ffmpeg.load({ coreURL, wasmURL });
     state.ffmpeg = ffmpeg;
     state.ffmpegLoaded = true;
     return ffmpeg;
