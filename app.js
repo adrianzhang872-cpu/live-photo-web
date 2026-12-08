@@ -74,6 +74,8 @@
   const progressPct = $("progressPct");
   const progressBarFill = $("progressBarFill");
 
+  const errorSection = $("errorSection");
+  const errorText = $("errorText");
   const resultSection = $("resultSection");
   const resultList = $("resultList");
   const videoFileInput = $("videoFileInput");
@@ -634,6 +636,7 @@
     btnExport.disabled = true;
     btnExportText.textContent = "正在生成...";
     progressSection.classList.remove("hidden");
+    errorSection.classList.add("hidden");
     resultSection.classList.add("hidden");
     state.generatedUrls.forEach((u) => URL.revokeObjectURL(u));
     state.generatedUrls = [];
@@ -678,6 +681,9 @@
       const dur = Math.max(0.1, state.endTime - state.startTime);
       let usedFastCopy = false;
 
+      const needApple = state.exportFormat === "apple" || state.exportFormat === "both";
+      const needAndroid = state.exportFormat === "android" || state.exportFormat === "both";
+
       const runPreciseEncode = async (forceMaxH = 0) => {
         const effMaxH = forceMaxH || maxH;
         const vf = effMaxH > 0 ? `scale=-2:'min(${effMaxH},ih)'` : "scale=trunc(iw/2)*2:trunc(ih/2)*2";
@@ -700,13 +706,19 @@
         }
         args.push("-movflags", "+faststart", "out.mp4");
         setProgress(28, "正在重编码实况视频...");
-        await ffmpeg.exec(args);
+        const rc = await ffmpeg.exec(args);
+        if (rc !== 0) {
+          throw new Error(`重编码失败 (exit=${rc})`);
+        }
       };
 
-      if (speedMode === "fast") {
-        setProgress(45, "极速无损切分视频流中...");
-        // Only map primary video + optional primary audio; drop iPhone MOV timecode/metadata tracks so -c copy succeeds!
-        const fastArgs = [
+      let movDirectBytes = null;
+      let mp4Bytes = null;
+
+      // Fast path when ONLY Apple Live Photo is needed: cut directly to MOV (supports ProRes/HEVC/PCM natively!)
+      if (speedMode === "fast" && needApple && !needAndroid) {
+        setProgress(45, "极速无损切分 MOV 中...");
+        const movArgs = [
           "-ss", state.startTime.toFixed(3),
           "-i", inName,
           "-t", dur.toFixed(3),
@@ -715,77 +727,117 @@
           "-c:v", "copy",
         ];
         if (keepAudio) {
-          fastArgs.push("-map", "0:a:0?", "-c:a", "copy");
+          movArgs.push("-map", "0:a:0?", "-c:a", "copy");
         } else {
-          fastArgs.push("-an");
+          movArgs.push("-an");
         }
-        fastArgs.push("-movflags", "+faststart", "-avoid_negative_ts", "make_zero", "out.mp4");
+        movArgs.push(
+          "-movflags", "+faststart+use_metadata_tags",
+          "-metadata", `com.apple.quicktime.content.identifier=${contentId}`,
+          "-avoid_negative_ts", "make_zero",
+          "-f", "mov",
+          "out.mov"
+        );
+        const rc = await ffmpeg.exec(movArgs);
+        if (rc === 0) {
+          try {
+            const b = await ffmpeg.readFile("out.mov");
+            if (b && b.length > 1024) {
+              movDirectBytes = b;
+              usedFastCopy = true;
+            }
+          } catch {}
+        }
+      }
 
-        let exitCode = await ffmpeg.exec(fastArgs);
-        // If audio codec wasn't MP4-compatible (e.g. PCM), retry keeping video copy + AAC audio
-        if (exitCode !== 0 && keepAudio) {
-          const fastVideoOnlyAudioAac = [
+      if (!movDirectBytes) {
+        if (speedMode === "fast") {
+          setProgress(45, "极速无损切分视频流中...");
+          const fastArgs = [
             "-ss", state.startTime.toFixed(3),
             "-i", inName,
             "-t", dur.toFixed(3),
             "-map", "0:v:0",
-            "-map", "0:a:0?",
             "-sn", "-dn",
             "-c:v", "copy",
-            "-c:a", "aac",
-            "-b:a", "128k",
-            "-movflags", "+faststart",
-            "-avoid_negative_ts", "make_zero",
-            "out.mp4",
           ];
-          exitCode = await ffmpeg.exec(fastVideoOnlyAudioAac);
-        }
-
-        let okFast = exitCode === 0;
-        if (okFast) {
-          try {
-            const testBytes = await ffmpeg.readFile("out.mp4");
-            if (!testBytes || testBytes.length < 1024) okFast = false;
-          } catch {
-            okFast = false;
+          if (keepAudio) {
+            fastArgs.push("-map", "0:a:0?", "-c:a", "copy");
+          } else {
+            fastArgs.push("-an");
           }
-        }
-        if (okFast) {
-          usedFastCopy = true;
+          fastArgs.push("-movflags", "+faststart", "-avoid_negative_ts", "make_zero", "out.mp4");
+
+          let exitCode = await ffmpeg.exec(fastArgs);
+          if (exitCode !== 0 && keepAudio) {
+            const fastVideoOnlyAudioAac = [
+              "-ss", state.startTime.toFixed(3),
+              "-i", inName,
+              "-t", dur.toFixed(3),
+              "-map", "0:v:0",
+              "-map", "0:a:0?",
+              "-sn", "-dn",
+              "-c:v", "copy",
+              "-c:a", "aac",
+              "-b:a", "128k",
+              "-movflags", "+faststart",
+              "-avoid_negative_ts", "make_zero",
+              "out.mp4",
+            ];
+            exitCode = await ffmpeg.exec(fastVideoOnlyAudioAac);
+          }
+
+          let okFast = exitCode === 0;
+          if (okFast) {
+            try {
+              const testBytes = await ffmpeg.readFile("out.mp4");
+              if (!testBytes || testBytes.length < 1024) okFast = false;
+              else mp4Bytes = testBytes;
+            } catch {
+              okFast = false;
+            }
+          }
+          if (okFast) {
+            usedFastCopy = true;
+          } else {
+            showToast("当前视频编码不支持无损直出，自动切换为 1080p 重编码...", 3000);
+            await runPreciseEncode(1080);
+            mp4Bytes = await ffmpeg.readFile("out.mp4");
+          }
         } else {
-          showToast("当前视频编码不支持无损直出，自动切换为 1080p 重编码...", 3000);
-          await runPreciseEncode(1080);
+          await runPreciseEncode();
+          mp4Bytes = await ffmpeg.readFile("out.mp4");
         }
-      } else {
-        await runPreciseEncode();
       }
 
-      const mp4Bytes = await ffmpeg.readFile("out.mp4");
-
       // Apple Live Photo (JPG + MOV)
-      if (state.exportFormat === "apple" || state.exportFormat === "both") {
+      if (needApple) {
         setProgress(92, "正在封装苹果实况 (JPG + MOV)...");
-        await ffmpeg.exec([
-          "-i", "out.mp4",
-          "-map", "0:v:0",
-          "-map", "0:a:0?",
-          "-c", "copy",
-          "-movflags", "+faststart+use_metadata_tags",
-          "-metadata", `com.apple.quicktime.content.identifier=${contentId}`,
-          "-f", "mov",
-          "out.mov",
-        ]);
-        const movBytes = await ffmpeg.readFile("out.mov");
+        let movBytes = movDirectBytes;
+        if (!movBytes) {
+          const rcMov = await ffmpeg.exec([
+            "-i", "out.mp4",
+            "-map", "0:v:0",
+            "-map", "0:a:0?",
+            "-c", "copy",
+            "-movflags", "+faststart+use_metadata_tags",
+            "-metadata", `com.apple.quicktime.content.identifier=${contentId}`,
+            "-f", "mov",
+            "out.mov",
+          ]);
+          if (rcMov !== 0) throw new Error(`封装 MOV 失败 (exit=${rcMov})`);
+          movBytes = await ffmpeg.readFile("out.mov");
+        }
         const appleExif = Meta.buildAppleExifApp1(contentId);
         const appleJpgBytes = Meta.injectJpegApp1Segments(baseJpegBytes, [appleExif]);
 
         addDownloadItem(`${safeName}.JPG`, new Blob([appleJpgBytes], { type: "image/jpeg" }));
         addDownloadItem(`${safeName}.MOV`, new Blob([movBytes], { type: "video/quicktime" }));
-        await ffmpeg.deleteFile("out.mov");
+        try { await ffmpeg.deleteFile("out.mov"); } catch {}
       }
 
       // Android Motion Photo (Single JPG)
-      if (state.exportFormat === "android" || state.exportFormat === "both") {
+      if (needAndroid && mp4Bytes) {
         setProgress(96, "正在封装安卓动态照片...");
         const relSec =
           state.coverMode === "custom_image"
@@ -802,19 +854,21 @@
         addDownloadItem(`${safeName}${suffix}.jpg`, new Blob([androidJpgBytes], { type: "image/jpeg" }));
       }
 
-      await ffmpeg.deleteFile(inName);
-      await ffmpeg.deleteFile("out.mp4");
+      try { await ffmpeg.deleteFile(inName); } catch {}
+      try { await ffmpeg.deleteFile("out.mp4"); } catch {}
 
       const elapsed = ((performance.now() - t0) / 1000).toFixed(1);
       setProgress(100, `完成（耗时 ${elapsed}s）`);
       resultSection.classList.remove("hidden");
       showToast(`${usedFastCopy ? "极速无损直出" : "重编码"}成功，耗时 ${elapsed}s！`);
     } catch (err) {
+      const logTail = state.ffmpegLogs && state.ffmpegLogs.length ? state.ffmpegLogs.slice(-5).join("\n") : "";
       const rawMsg =
         (err && err.message) ||
         (typeof err === "string" ? err : "") ||
-        (state.ffmpegLogs && state.ffmpegLogs.length ? state.ffmpegLogs.slice(-2).join(" | ") : "") ||
         String(err);
+      errorText.textContent = logTail ? `${rawMsg}\n\n[FFmpeg 日志]\n${logTail}` : rawMsg;
+      errorSection.classList.remove("hidden");
       showToast(`生成失败: ${rawMsg}`, 5500);
     } finally {
       btnExport.disabled = false;
