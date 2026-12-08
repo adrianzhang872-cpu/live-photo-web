@@ -53,9 +53,14 @@
   const coverCustomControls = $("coverCustomControls");
   const selectCoverFit = $("selectCoverFit");
 
+  const selectSpeedMode = $("selectSpeedMode");
   const selectAudio = $("selectAudio");
   const selectResolution = $("selectResolution");
   const inputOutputName = $("inputOutputName");
+
+  selectSpeedMode.addEventListener("change", () => {
+    selectResolution.disabled = selectSpeedMode.value === "fast";
+  });
 
   const progressSection = $("progressSection");
   const progressTitle = $("progressTitle");
@@ -558,7 +563,8 @@
       setProgress(15, "正在准备封面与视频数据...");
 
       const safeName = (inputOutputName.value.trim() || "IMG_LivePhoto").replace(/[\\/:*?"<>|]+/g, "_");
-      const maxH = selectResolution.value ? parseInt(selectResolution.value, 10) : 0;
+      const speedMode = selectSpeedMode.value; // 'fast' | 'precise'
+      const maxH = speedMode === "precise" && selectResolution.value ? parseInt(selectResolution.value, 10) : 0;
       const keepAudio = selectAudio.value === "1";
 
       let outW = state.width;
@@ -581,27 +587,63 @@
       await ffmpeg.writeFile(inName, videoBytes);
 
       const dur = Math.max(0.1, state.endTime - state.startTime);
-      const vf = maxH > 0 ? `scale=-2:'min(${maxH},ih)'` : "scale=trunc(iw/2)*2:trunc(ih/2)*2";
 
-      const args = [
-        "-ss", state.startTime.toFixed(3),
-        "-i", inName,
-        "-t", dur.toFixed(3),
-        "-vf", vf,
-        "-c:v", "libx264",
-        "-preset", "ultrafast",
-        "-crf", "20",
-        "-pix_fmt", "yuv420p",
-      ];
-      if (keepAudio) {
-        args.push("-c:a", "aac", "-b:a", "160k");
+      const runPreciseEncode = async (forceMaxH = 0) => {
+        const effMaxH = forceMaxH || maxH;
+        const vf = effMaxH > 0 ? `scale=-2:'min(${effMaxH},ih)'` : "scale=trunc(iw/2)*2:trunc(ih/2)*2";
+        const args = [
+          "-ss", state.startTime.toFixed(3),
+          "-i", inName,
+          "-t", dur.toFixed(3),
+          "-vf", vf,
+          "-c:v", "libx264",
+          "-preset", "ultrafast",
+          "-crf", "22",
+          "-pix_fmt", "yuv420p",
+        ];
+        if (keepAudio) {
+          args.push("-c:a", "aac", "-b:a", "128k");
+        } else {
+          args.push("-an");
+        }
+        args.push("-movflags", "+faststart", "out.mp4");
+        setProgress(25, "正在重编码实况视频...");
+        await ffmpeg.exec(args);
+      };
+
+      if (speedMode === "fast") {
+        setProgress(35, "极速无损切分视频流中...");
+        const fastArgs = [
+          "-ss", state.startTime.toFixed(3),
+          "-i", inName,
+          "-t", dur.toFixed(3),
+          "-c:v", "copy",
+        ];
+        if (keepAudio) {
+          fastArgs.push("-c:a", "copy");
+        } else {
+          fastArgs.push("-an");
+        }
+        fastArgs.push("-movflags", "+faststart", "-avoid_negative_ts", "make_zero", "out.mp4");
+
+        const exitCode = await ffmpeg.exec(fastArgs);
+        let okFast = exitCode === 0;
+        if (okFast) {
+          try {
+            const testBytes = await ffmpeg.readFile("out.mp4");
+            if (!testBytes || testBytes.length < 1024) okFast = false;
+          } catch {
+            okFast = false;
+          }
+        }
+        if (!okFast) {
+          showToast("当前视频编码不支持无损直出，自动切换为 1080p 重编码...", 3000);
+          await runPreciseEncode(1080);
+        }
       } else {
-        args.push("-an");
+        await runPreciseEncode();
       }
-      args.push("-movflags", "+faststart", "out.mp4");
 
-      setProgress(25, "正在本地转码实况视频...");
-      await ffmpeg.exec(args);
       const mp4Bytes = await ffmpeg.readFile("out.mp4");
 
       // Apple Live Photo (JPG + MOV)
