@@ -280,6 +280,14 @@ input:focus, select:focus { border-color: var(--accent-amber); }
 .progress-bar-bg { height: 8px; background: var(--bg-canvas); border-radius: 999px; overflow: hidden; border: 1px solid var(--border-hairline); }
 .progress-bar-fill { height: 100%; width: 0%; background: var(--accent-amber); transition: width 0.15s; }
 
+.error-section { background: rgba(239, 68, 68, 0.08); }
+.error-text {
+  margin: 0; white-space: pre-wrap; word-break: break-all;
+  font-size: 11px; color: #fca5a5; background: var(--bg-canvas);
+  border: 1px solid rgba(239, 68, 68, 0.35); border-radius: 6px; padding: 8px;
+  max-height: 140px; overflow-y: auto;
+}
+
 .result-section { background: rgba(20, 184, 166, 0.05); }
 .result-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .result-item {
