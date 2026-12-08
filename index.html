@@ -163,8 +163,8 @@
           <label class="field">
             <span>处理模式</span>
             <select id="selectSpeedMode">
-              <option value="fast" selected>极速直出（推荐 · 4K 秒生成，无损画质）</option>
-              <option value="precise">精确重编码（毫秒精准 · 可压缩分辨率，4K 较慢）</option>
+              <option value="fast" selected>极速无损直出（推荐 · 4K 秒生成，不重编码）</option>
+              <option value="precise">重编码模式（可改分辨率 · 毫秒精准，4K 较慢）</option>
             </select>
           </label>
 
@@ -177,11 +177,11 @@
               </select>
             </label>
             <label class="field">
-              <span>分辨率（重编码生效）</span>
-              <select id="selectResolution" disabled>
-                <option value="1080" selected>1080p（推荐）</option>
-                <option value="720">720p（更快）</option>
-                <option value="">原画质</option>
+              <span>分辨率</span>
+              <select id="selectResolution">
+                <option value="" selected>原画质（极速直出）</option>
+                <option value="1080">1080p（自动重编码）</option>
+                <option value="720">720p（自动重编码）</option>
               </select>
             </label>
           </div>
