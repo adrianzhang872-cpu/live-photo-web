@@ -1,0 +1,659 @@
+(() => {
+  const Meta = window.LivePhotoMetadata;
+
+  const state = {
+    videoFile: null,
+    videoUrl: null,
+    duration: 0,
+    width: 0,
+    height: 0,
+    startTime: 0,
+    endTime: 3,
+    coverMode: "video_frame", // 'video_frame' | 'custom_image'
+    coverTimestamp: 0,
+    customCoverFile: null,
+    customCoverUrl: null,
+    exportFormat: "both",
+    isSimulatingLive: false,
+    ffmpeg: null,
+    ffmpegLoaded: false,
+    generatedUrls: [],
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const dropzone = $("dropzone");
+  const playerArea = $("playerArea");
+  const video = $("videoPlayer");
+  const liveBadge = $("liveBadge");
+  const btnHoldLive = $("btnHoldLive");
+
+  const videoNameLabel = $("videoNameLabel");
+  const videoMetaLabel = $("videoMetaLabel");
+  const btnExport = $("btnExport");
+  const btnExportText = $("btnExportText");
+
+  const btnPlayPause = $("btnPlayPause");
+  const timecodeDisplay = $("timecodeDisplay");
+  const timelineTrack = $("timelineTrack");
+  const timelineSelection = $("timelineSelection");
+  const handleLeft = $("handleLeft");
+  const handleRight = $("handleRight");
+  const coverPin = $("coverPin");
+  const playhead = $("playhead");
+
+  const inputStart = $("inputStart");
+  const inputEnd = $("inputEnd");
+  const segmentDurationBadge = $("segmentDurationBadge");
+  const chkLoopSegment = $("chkLoopSegment");
+
+  const coverPreviewImg = $("coverPreviewImg");
+  const coverPlaceholder = $("coverPlaceholder");
+  const coverTimeTag = $("coverTimeTag");
+  const coverVideoControls = $("coverVideoControls");
+  const coverCustomControls = $("coverCustomControls");
+  const selectCoverFit = $("selectCoverFit");
+
+  const selectAudio = $("selectAudio");
+  const selectResolution = $("selectResolution");
+  const inputOutputName = $("inputOutputName");
+
+  const progressSection = $("progressSection");
+  const progressTitle = $("progressTitle");
+  const progressPct = $("progressPct");
+  const progressBarFill = $("progressBarFill");
+
+  const resultSection = $("resultSection");
+  const resultList = $("resultList");
+  const videoFileInput = $("videoFileInput");
+  const coverFileInput = $("coverFileInput");
+  const toastEl = $("toast");
+
+  let toastTimer = null;
+  function showToast(msg, ms = 2600) {
+    toastEl.textContent = msg;
+    toastEl.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.add("hidden"), ms);
+  }
+
+  function formatTime(sec) {
+    const s = Math.max(0, Number(sec) || 0);
+    const mins = Math.floor(s / 60);
+    const rem = s % 60;
+    return `${String(mins).padStart(2, "0")}:${rem.toFixed(2).padStart(5, "0")}`;
+  }
+
+  function setProgress(pct, title) {
+    if (title) progressTitle.textContent = title;
+    const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+    progressPct.textContent = `${clamped}%`;
+    progressBarFill.style.width = `${clamped}%`;
+  }
+
+  function loadVideoFile(file) {
+    if (state.videoUrl) URL.revokeObjectURL(state.videoUrl);
+    state.videoFile = file;
+    state.videoUrl = URL.createObjectURL(file);
+
+    const baseName = file.name.replace(/\.[^.]+$/, "");
+    inputOutputName.value = `IMG_${baseName}`;
+    videoNameLabel.textContent = file.name;
+    resultSection.classList.add("hidden");
+
+    video.src = state.videoUrl;
+    video.load();
+  }
+
+  video.addEventListener("loadedmetadata", () => {
+    state.duration = Math.max(0.2, video.duration || 0);
+    state.width = video.videoWidth || 1280;
+    state.height = video.videoHeight || 720;
+    state.startTime = 0;
+    state.endTime = state.duration <= 10 ? state.duration : Math.min(5, state.duration);
+    state.coverTimestamp = 0;
+
+    videoMetaLabel.textContent = `${state.width}×${state.height} · ${formatTime(state.duration)}`;
+    dropzone.classList.add("hidden");
+    playerArea.classList.remove("hidden");
+    btnExport.disabled = false;
+
+    video.currentTime = 0;
+    syncRangeUI();
+    refreshCoverPreview();
+  });
+
+  function syncRangeUI() {
+    if (!state.duration) return;
+    state.startTime = Math.max(0, Math.min(state.startTime, state.duration - 0.1));
+    state.endTime = Math.max(state.startTime + 0.1, Math.min(state.endTime, state.duration));
+    state.coverTimestamp = Math.max(0, Math.min(state.coverTimestamp, state.duration));
+
+    inputStart.value = state.startTime.toFixed(2);
+    inputEnd.value = state.endTime.toFixed(2);
+    inputStart.max = state.duration.toFixed(2);
+    inputEnd.max = state.duration.toFixed(2);
+
+    segmentDurationBadge.textContent = `${(state.endTime - state.startTime).toFixed(2)} s`;
+
+    const leftPct = (state.startTime / state.duration) * 100;
+    const rightPct = (state.endTime / state.duration) * 100;
+    timelineSelection.style.left = `${leftPct}%`;
+    timelineSelection.style.width = `${Math.max(0.5, rightPct - leftPct)}%`;
+
+    coverPin.style.left = `${(state.coverTimestamp / state.duration) * 100}%`;
+    coverPin.classList.toggle("hidden", state.coverMode !== "video_frame");
+  }
+
+  function updatePlayhead() {
+    if (!state.duration) return;
+    const cur = video.currentTime || 0;
+    playhead.style.left = `${Math.max(0, Math.min(100, (cur / state.duration) * 100))}%`;
+    timecodeDisplay.textContent = `${formatTime(cur)} / ${formatTime(state.duration)}`;
+  }
+
+  async function captureFrameDataUrl(timestamp) {
+    return new Promise((resolve, reject) => {
+      const helper = document.createElement("video");
+      helper.muted = true;
+      helper.playsInline = true;
+      helper.preload = "auto";
+      helper.src = state.videoUrl;
+      helper.onloadedmetadata = () => {
+        helper.currentTime = Math.max(0, Math.min(timestamp, helper.duration || timestamp));
+      };
+      helper.onseeked = () => {
+        const canvas = document.createElement("canvas");
+        canvas.width = helper.videoWidth || state.width;
+        canvas.height = helper.videoHeight || state.height;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(helper, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL("image/jpeg", 0.92));
+      };
+      helper.onerror = () => reject(new Error("读取视频帧失败"));
+    });
+  }
+
+  async function refreshCoverPreview() {
+    if (!state.videoFile) return;
+    if (state.coverMode === "custom_image") {
+      if (state.customCoverUrl) {
+        coverPreviewImg.src = state.customCoverUrl;
+        coverPreviewImg.classList.remove("hidden");
+        coverPlaceholder.classList.add("hidden");
+        coverTimeTag.textContent = "自定义图片";
+        coverTimeTag.classList.remove("hidden");
+      } else {
+        coverPreviewImg.classList.add("hidden");
+        coverPlaceholder.textContent = "请选择本地图片作为封面";
+        coverPlaceholder.classList.remove("hidden");
+        coverTimeTag.classList.add("hidden");
+      }
+      return;
+    }
+
+    try {
+      const dataUrl = await captureFrameDataUrl(state.coverTimestamp);
+      coverPreviewImg.src = dataUrl;
+      coverPreviewImg.classList.remove("hidden");
+      coverPlaceholder.classList.add("hidden");
+      coverTimeTag.textContent = `${state.coverTimestamp.toFixed(2)} s`;
+      coverTimeTag.classList.remove("hidden");
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+
+  async function renderCoverJpegBytes(targetW, targetH) {
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d");
+
+    if (state.coverMode === "custom_image" && state.customCoverUrl) {
+      const img = await new Promise((resolve, reject) => {
+        const i = new Image();
+        i.onload = () => resolve(i);
+        i.onerror = () => reject(new Error("加载自定义封面失败"));
+        i.src = state.customCoverUrl;
+      });
+      const fit = selectCoverFit.value;
+      if (fit === "original" || !targetW || !targetH) {
+        canvas.width = img.naturalWidth;
+        canvas.height = img.naturalHeight;
+        ctx.drawImage(img, 0, 0);
+      } else if (fit === "contain") {
+        canvas.width = targetW;
+        canvas.height = targetH;
+        ctx.fillStyle = "#000000";
+        ctx.fillRect(0, 0, targetW, targetH);
+        const scale = Math.min(targetW / img.naturalWidth, targetH / img.naturalHeight);
+        const dw = img.naturalWidth * scale;
+        const dh = img.naturalHeight * scale;
+        ctx.drawImage(img, (targetW - dw) / 2, (targetH - dh) / 2, dw, dh);
+      } else {
+        // cover
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const scale = Math.max(targetW / img.naturalWidth, targetH / img.naturalHeight);
+        const dw = img.naturalWidth * scale;
+        const dh = img.naturalHeight * scale;
+        ctx.drawImage(img, (targetW - dw) / 2, (targetH - dh) / 2, dw, dh);
+      }
+    } else {
+      const helper = document.createElement("video");
+      helper.muted = true;
+      helper.playsInline = true;
+      helper.src = state.videoUrl;
+      await new Promise((resolve, reject) => {
+        helper.onloadedmetadata = () => {
+          helper.currentTime = Math.max(0, Math.min(state.coverTimestamp, helper.duration || state.coverTimestamp));
+        };
+        helper.onseeked = resolve;
+        helper.onerror = () => reject(new Error("截取封面帧失败"));
+      });
+      canvas.width = targetW || helper.videoWidth;
+      canvas.height = targetH || helper.videoHeight;
+      ctx.drawImage(helper, 0, 0, canvas.width, canvas.height);
+    }
+
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.95));
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+
+  // Drag & Drop
+  document.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    dropzone.classList.add("drag-over");
+  });
+  document.addEventListener("dragleave", () => dropzone.classList.remove("drag-over"));
+  document.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dropzone.classList.remove("drag-over");
+    const file = e.dataTransfer?.files?.[0];
+    if (!file) return;
+    if (file.type.startsWith("image/")) {
+      setCustomCoverFile(file);
+    } else {
+      loadVideoFile(file);
+    }
+  });
+
+  function setCustomCoverFile(file) {
+    if (state.customCoverUrl) URL.revokeObjectURL(state.customCoverUrl);
+    state.customCoverFile = file;
+    state.customCoverUrl = URL.createObjectURL(file);
+    setCoverMode("custom_image");
+    refreshCoverPreview();
+  }
+
+  $("btnPickVideoTop").addEventListener("click", () => videoFileInput.click());
+  $("btnPickVideoEmpty").addEventListener("click", () => videoFileInput.click());
+  videoFileInput.addEventListener("change", (e) => {
+    const f = e.target.files?.[0];
+    if (f) loadVideoFile(f);
+    e.target.value = "";
+  });
+
+  $("btnPickCoverImage").addEventListener("click", () => coverFileInput.click());
+  coverFileInput.addEventListener("change", (e) => {
+    const f = e.target.files?.[0];
+    if (f) setCustomCoverFile(f);
+    e.target.value = "";
+  });
+
+  // Transport
+  function togglePlay() {
+    if (!state.videoFile) return;
+    if (video.paused) {
+      if (chkLoopSegment.checked && (video.currentTime < state.startTime || video.currentTime >= state.endTime)) {
+        video.currentTime = state.startTime;
+      }
+      video.play();
+    } else {
+      video.pause();
+    }
+  }
+  video.addEventListener("play", () => (btnPlayPause.textContent = "❚❚"));
+  video.addEventListener("pause", () => (btnPlayPause.textContent = "▶"));
+  video.addEventListener("timeupdate", () => {
+    if (state.isSimulatingLive) {
+      if (video.currentTime >= state.endTime) video.currentTime = state.startTime;
+    } else if (chkLoopSegment.checked && !video.paused && video.currentTime >= state.endTime) {
+      video.currentTime = state.startTime;
+    }
+    updatePlayhead();
+  });
+
+  btnHoldLive.addEventListener("pointerdown", () => {
+    if (!state.videoFile) return;
+    state.isSimulatingLive = true;
+    liveBadge.classList.remove("hidden");
+    video.currentTime = state.startTime;
+    video.play();
+  });
+  window.addEventListener("pointerup", () => {
+    if (!state.isSimulatingLive) return;
+    state.isSimulatingLive = false;
+    video.pause();
+    liveBadge.classList.add("hidden");
+  });
+
+  // Pointer-based Timeline Dragging (supports mouse + touch!)
+  let dragMode = null;
+  let dragStartX = 0;
+  let dragInitStart = 0;
+  let dragInitEnd = 0;
+
+  function clientXToTime(clientX) {
+    const rect = timelineTrack.getBoundingClientRect();
+    return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)) * state.duration;
+  }
+
+  handleLeft.addEventListener("pointerdown", (e) => { e.stopPropagation(); dragMode = "left"; });
+  handleRight.addEventListener("pointerdown", (e) => { e.stopPropagation(); dragMode = "right"; });
+  coverPin.addEventListener("pointerdown", (e) => { e.stopPropagation(); dragMode = "cover"; });
+  timelineSelection.addEventListener("pointerdown", (e) => {
+    if (e.target === handleLeft || e.target === handleRight) return;
+    e.stopPropagation();
+    dragMode = "range";
+    dragStartX = e.clientX;
+    dragInitStart = state.startTime;
+    dragInitEnd = state.endTime;
+  });
+  timelineTrack.addEventListener("pointerdown", (e) => {
+    dragMode = "scrub";
+    video.currentTime = clientXToTime(e.clientX);
+    updatePlayhead();
+  });
+
+  window.addEventListener("pointermove", (e) => {
+    if (!dragMode || !state.duration) return;
+    const t = clientXToTime(e.clientX);
+    if (dragMode === "left") {
+      state.startTime = Math.min(t, state.endTime - 0.1);
+      video.currentTime = state.startTime;
+      syncRangeUI();
+    } else if (dragMode === "right") {
+      state.endTime = Math.max(t, state.startTime + 0.1);
+      video.currentTime = state.endTime;
+      syncRangeUI();
+    } else if (dragMode === "range") {
+      const rect = timelineTrack.getBoundingClientRect();
+      const dt = ((e.clientX - dragStartX) / rect.width) * state.duration;
+      const span = dragInitEnd - dragInitStart;
+      state.startTime = Math.max(0, Math.min(state.duration - span, dragInitStart + dt));
+      state.endTime = state.startTime + span;
+      syncRangeUI();
+    } else if (dragMode === "cover") {
+      state.coverTimestamp = t;
+      video.currentTime = t;
+      syncRangeUI();
+    } else if (dragMode === "scrub") {
+      video.currentTime = t;
+      updatePlayhead();
+    }
+  });
+
+  window.addEventListener("pointerup", () => {
+    if (dragMode === "cover") refreshCoverPreview();
+    dragMode = null;
+  });
+
+  inputStart.addEventListener("change", () => {
+    state.startTime = parseFloat(inputStart.value) || 0;
+    syncRangeUI();
+  });
+  inputEnd.addEventListener("change", () => {
+    state.endTime = parseFloat(inputEnd.value) || 0.1;
+    syncRangeUI();
+  });
+
+  document.querySelectorAll(".preset-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (!state.duration) return;
+      const dur = btn.dataset.dur;
+      if (dur === "all") {
+        state.startTime = 0;
+        state.endTime = state.duration;
+      } else {
+        const len = parseFloat(dur);
+        if (state.startTime + len <= state.duration) {
+          state.endTime = state.startTime + len;
+        } else {
+          state.endTime = state.duration;
+          state.startTime = Math.max(0, state.duration - len);
+        }
+      }
+      syncRangeUI();
+    });
+  });
+
+  document.querySelectorAll("#formatSegmented .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#formatSegmented .seg-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.exportFormat = btn.dataset.format;
+    });
+  });
+
+  function setCoverMode(mode) {
+    state.coverMode = mode;
+    document.querySelectorAll("#coverModeSegmented .seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.mode === mode);
+    });
+    coverVideoControls.classList.toggle("hidden", mode !== "video_frame");
+    coverCustomControls.classList.toggle("hidden", mode !== "custom_image");
+    syncRangeUI();
+    refreshCoverPreview();
+  }
+  document.querySelectorAll("#coverModeSegmented .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => setCoverMode(btn.dataset.mode));
+  });
+
+  $("btnPlayPause").addEventListener("click", togglePlay);
+  $("btnPrevFrame").addEventListener("click", () => {
+    video.pause();
+    video.currentTime = Math.max(0, video.currentTime - 1 / 30);
+    updatePlayhead();
+  });
+  $("btnNextFrame").addEventListener("click", () => {
+    video.pause();
+    video.currentTime = Math.min(state.duration, video.currentTime + 1 / 30);
+    updatePlayhead();
+  });
+  $("btnSetStart").addEventListener("click", () => {
+    state.startTime = Math.min(video.currentTime, state.endTime - 0.1);
+    syncRangeUI();
+  });
+  $("btnSetEnd").addEventListener("click", () => {
+    state.endTime = Math.max(video.currentTime, state.startTime + 0.1);
+    syncRangeUI();
+  });
+
+  function setCurrentAsCover() {
+    if (!state.videoFile) return;
+    state.coverTimestamp = video.currentTime || 0;
+    setCoverMode("video_frame");
+    showToast(`已将 ${state.coverTimestamp.toFixed(2)}s 设为封面帧`);
+  }
+  $("btnSetCoverFrame").addEventListener("click", setCurrentAsCover);
+  $("btnUseCurrentFrame").addEventListener("click", setCurrentAsCover);
+  $("btnJumpToCover").addEventListener("click", () => {
+    video.pause();
+    video.currentTime = state.coverTimestamp;
+    updatePlayhead();
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement?.tagName)) return;
+    if (!state.videoFile) return;
+    if (e.code === "Space") { e.preventDefault(); togglePlay(); }
+    else if (e.key.toLowerCase() === "i") $("btnSetStart").click();
+    else if (e.key.toLowerCase() === "o") $("btnSetEnd").click();
+    else if (e.key.toLowerCase() === "c") setCurrentAsCover();
+  });
+
+  // FFmpeg.wasm loader (single-threaded core, no COOP/COEP required)
+  async function fetchBlobURL(url, mime) {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`加载引擎资源失败: ${url}`);
+    const buf = await res.arrayBuffer();
+    return URL.createObjectURL(new Blob([buf], { type: mime }));
+  }
+
+  async function ensureFFmpeg() {
+    if (state.ffmpegLoaded && state.ffmpeg) return state.ffmpeg;
+    if (!window.FFmpegWASM || !window.FFmpegWASM.FFmpeg) {
+      throw new Error("转码组件未加载，请检查网络连接");
+    }
+    setProgress(5, "首次加载转码引擎 (~30MB)...");
+    const ffmpeg = new window.FFmpegWASM.FFmpeg();
+    ffmpeg.on("progress", ({ progress }) => {
+      const pct = 20 + Math.min(70, Math.max(0, progress * 70));
+      setProgress(pct, "正在本地转码实况视频...");
+    });
+    const coreBase = "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd";
+    await ffmpeg.load({
+      coreURL: await fetchBlobURL(`${coreBase}/ffmpeg-core.js`, "text/javascript"),
+      wasmURL: await fetchBlobURL(`${coreBase}/ffmpeg-core.wasm`, "application/wasm"),
+    });
+    state.ffmpeg = ffmpeg;
+    state.ffmpegLoaded = true;
+    return ffmpeg;
+  }
+
+  function addDownloadItem(filename, blob) {
+    const url = URL.createObjectURL(blob);
+    state.generatedUrls.push(url);
+    const li = document.createElement("li");
+    li.className = "result-item";
+    const span = document.createElement("span");
+    span.className = "result-item-name";
+    span.textContent = filename;
+    const a = document.createElement("a");
+    a.className = "dl-btn";
+    a.href = url;
+    a.download = filename;
+    a.textContent = "保存";
+    li.appendChild(span);
+    li.appendChild(a);
+    resultList.appendChild(li);
+  }
+
+  btnExport.addEventListener("click", async () => {
+    if (!state.videoFile) return;
+    if (state.coverMode === "custom_image" && !state.customCoverUrl) {
+      showToast("请先选择自定义封面图片");
+      return;
+    }
+
+    btnExport.disabled = true;
+    btnExportText.textContent = "正在生成...";
+    progressSection.classList.remove("hidden");
+    resultSection.classList.add("hidden");
+    state.generatedUrls.forEach((u) => URL.revokeObjectURL(u));
+    state.generatedUrls = [];
+    resultList.innerHTML = "";
+
+    try {
+      const ffmpeg = await ensureFFmpeg();
+      setProgress(15, "正在准备封面与视频数据...");
+
+      const safeName = (inputOutputName.value.trim() || "IMG_LivePhoto").replace(/[\\/:*?"<>|]+/g, "_");
+      const maxH = selectResolution.value ? parseInt(selectResolution.value, 10) : 0;
+      const keepAudio = selectAudio.value === "1";
+
+      let outW = state.width;
+      let outH = state.height;
+      if (maxH > 0 && outH > maxH) {
+        const scale = maxH / outH;
+        outH = Math.floor(maxH / 2) * 2;
+        outW = Math.floor((outW * scale) / 2) * 2;
+      } else {
+        outW = Math.floor(outW / 2) * 2;
+        outH = Math.floor(outH / 2) * 2;
+      }
+
+      const baseJpegBytes = await renderCoverJpegBytes(outW, outH);
+      const contentId = Meta.generateAppleUUID();
+
+      const inputExt = (state.videoFile.name.split(".").pop() || "mp4").toLowerCase();
+      const inName = `input.${inputExt}`;
+      const videoBytes = new Uint8Array(await state.videoFile.arrayBuffer());
+      await ffmpeg.writeFile(inName, videoBytes);
+
+      const dur = Math.max(0.1, state.endTime - state.startTime);
+      const vf = maxH > 0 ? `scale=-2:'min(${maxH},ih)'` : "scale=trunc(iw/2)*2:trunc(ih/2)*2";
+
+      const args = [
+        "-ss", state.startTime.toFixed(3),
+        "-i", inName,
+        "-t", dur.toFixed(3),
+        "-vf", vf,
+        "-c:v", "libx264",
+        "-preset", "ultrafast",
+        "-crf", "20",
+        "-pix_fmt", "yuv420p",
+      ];
+      if (keepAudio) {
+        args.push("-c:a", "aac", "-b:a", "160k");
+      } else {
+        args.push("-an");
+      }
+      args.push("-movflags", "+faststart", "out.mp4");
+
+      setProgress(25, "正在本地转码实况视频...");
+      await ffmpeg.exec(args);
+      const mp4Bytes = await ffmpeg.readFile("out.mp4");
+
+      // Apple Live Photo (JPG + MOV)
+      if (state.exportFormat === "apple" || state.exportFormat === "both") {
+        setProgress(92, "正在封装苹果实况 (JPG + MOV)...");
+        await ffmpeg.exec([
+          "-i", "out.mp4",
+          "-c", "copy",
+          "-movflags", "+faststart+use_metadata_tags",
+          "-metadata", `com.apple.quicktime.content.identifier=${contentId}`,
+          "-f", "mov",
+          "out.mov",
+        ]);
+        const movBytes = await ffmpeg.readFile("out.mov");
+        const appleExif = Meta.buildAppleExifApp1(contentId);
+        const appleJpgBytes = Meta.injectJpegApp1Segments(baseJpegBytes, [appleExif]);
+
+        addDownloadItem(`${safeName}.JPG`, new Blob([appleJpgBytes], { type: "image/jpeg" }));
+        addDownloadItem(`${safeName}.MOV`, new Blob([movBytes], { type: "video/quicktime" }));
+        await ffmpeg.deleteFile("out.mov");
+      }
+
+      // Android Motion Photo (Single JPG)
+      if (state.exportFormat === "android" || state.exportFormat === "both") {
+        setProgress(96, "正在封装安卓动态照片...");
+        const relSec =
+          state.coverMode === "custom_image"
+            ? 0
+            : Math.max(0, Math.min(state.coverTimestamp - state.startTime, dur));
+        const presentationUs = Math.round(relSec * 1_000_000);
+        const appleExif = Meta.buildAppleExifApp1(contentId);
+        const androidXmp = Meta.buildAndroidXmpApp1(mp4Bytes.length, presentationUs);
+        const androidJpgBytes = Meta.concatBytes(
+          Meta.injectJpegApp1Segments(baseJpegBytes, [appleExif, androidXmp]),
+          mp4Bytes
+        );
+        const suffix = state.exportFormat === "both" ? "_MotionPhoto" : "";
+        addDownloadItem(`${safeName}${suffix}.jpg`, new Blob([androidJpgBytes], { type: "image/jpeg" }));
+      }
+
+      await ffmpeg.deleteFile(inName);
+      await ffmpeg.deleteFile("out.mp4");
+
+      setProgress(100, "完成！");
+      resultSection.classList.remove("hidden");
+      showToast("实况照片生成成功，点击右侧按钮保存！");
+    } catch (err) {
+      showToast(`生成失败: ${err.message}`, 4000);
+    } finally {
+      btnExport.disabled = false;
+      btnExportText.textContent = "生成实况";
+      setTimeout(() => progressSection.classList.add("hidden"), 1000);
+    }
+  });
+})();
