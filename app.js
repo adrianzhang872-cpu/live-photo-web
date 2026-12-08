@@ -250,23 +250,46 @@
         ctx.drawImage(img, (targetW - dw) / 2, (targetH - dh) / 2, dw, dh);
       }
     } else {
+      // Reuse already-captured preview image if available, or seek safely on iOS Safari
       const helper = document.createElement("video");
       helper.muted = true;
       helper.playsInline = true;
+      helper.preload = "auto";
       helper.src = state.videoUrl;
       await new Promise((resolve, reject) => {
-        helper.onloadedmetadata = () => {
-          helper.currentTime = Math.max(0, Math.min(state.coverTimestamp, helper.duration || state.coverTimestamp));
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          resolve();
         };
-        helper.onseeked = resolve;
-        helper.onerror = () => reject(new Error("截取封面帧失败"));
+        const timer = setTimeout(() => finish(), 4000);
+        helper.onloadeddata = () => {
+          const targetT = Math.max(0.01, Math.min(state.coverTimestamp, (helper.duration || 1) - 0.01));
+          if (Math.abs((helper.currentTime || 0) - targetT) < 0.02) {
+            clearTimeout(timer);
+            finish();
+          } else {
+            helper.currentTime = targetT;
+          }
+        };
+        helper.onseeked = () => {
+          clearTimeout(timer);
+          finish();
+        };
+        helper.onerror = () => {
+          clearTimeout(timer);
+          reject(new Error("截取封面帧失败"));
+        };
+        helper.load();
       });
-      canvas.width = targetW || helper.videoWidth;
-      canvas.height = targetH || helper.videoHeight;
+      canvas.width = targetW || helper.videoWidth || state.width;
+      canvas.height = targetH || helper.videoHeight || state.height;
       ctx.drawImage(helper, 0, 0, canvas.width, canvas.height);
     }
 
-    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.95));
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.92));
+    if (!blob) throw new Error("封面图像编码失败（可能是手机内存不足）");
     return new Uint8Array(await blob.arrayBuffer());
   }
 
@@ -547,6 +570,13 @@
     }
     setProgress(5, "正在连接转码引擎...");
     const ffmpeg = new window.FFmpegWASM.FFmpeg();
+    state.ffmpegLogs = [];
+    ffmpeg.on("log", ({ message }) => {
+      if (message) {
+        state.ffmpegLogs.push(message);
+        if (state.ffmpegLogs.length > 20) state.ffmpegLogs.shift();
+      }
+    });
     ffmpeg.on("progress", ({ progress }) => {
       const pct = 30 + Math.min(60, Math.max(0, progress * 60));
       setProgress(pct, "正在本地处理实况视频...");
@@ -635,9 +665,15 @@
 
       const inputExt = (state.videoFile.name.split(".").pop() || "mp4").toLowerCase();
       const inName = `input.${inputExt}`;
+      state.ffmpegLogs = [];
+      try { await ffmpeg.deleteFile("out.mp4"); } catch {}
+      try { await ffmpeg.deleteFile("out.mov"); } catch {}
+      try { await ffmpeg.deleteFile(inName); } catch {}
+
       setProgress(18, "正在读入视频到浏览器内存...");
-      const videoBytes = new Uint8Array(await state.videoFile.arrayBuffer());
+      let videoBytes = new Uint8Array(await state.videoFile.arrayBuffer());
       await ffmpeg.writeFile(inName, videoBytes);
+      videoBytes = null; // Free JS heap copy ASAP for iOS Safari memory limits
 
       const dur = Math.max(0.1, state.endTime - state.startTime);
       let usedFastCopy = false;
@@ -774,7 +810,12 @@
       resultSection.classList.remove("hidden");
       showToast(`${usedFastCopy ? "极速无损直出" : "重编码"}成功，耗时 ${elapsed}s！`);
     } catch (err) {
-      showToast(`生成失败: ${err.message}`, 4000);
+      const rawMsg =
+        (err && err.message) ||
+        (typeof err === "string" ? err : "") ||
+        (state.ffmpegLogs && state.ffmpegLogs.length ? state.ffmpegLogs.slice(-2).join(" | ") : "") ||
+        String(err);
+      showToast(`生成失败: ${rawMsg}`, 5500);
     } finally {
       btnExport.disabled = false;
       btnExportText.textContent = "生成实况";
