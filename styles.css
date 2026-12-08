@@ -292,6 +292,24 @@ input:focus, select:focus { border-color: var(--accent-amber); }
   color: #5eead4; text-decoration: none; padding: 4px 10px; border-radius: 5px; font-size: 12px; flex-shrink: 0;
 }
 
+.ios-guide {
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  line-height: 1.55;
+}
+.ios-guide strong { color: var(--text-primary); display: block; margin-bottom: 3px; }
+.ios-guide p { margin: 0; }
+.ios-guide code {
+  background: var(--bg-elevated); padding: 1px 4px; border-radius: 3px;
+  color: var(--text-primary); font-family: var(--font-mono); font-size: 10px;
+}
+.ios-guide a { color: var(--accent-amber); text-decoration: none; }
+.ios-guide a:hover { text-decoration: underline; }
+
 .toast {
   position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
   background: var(--bg-elevated); border: 1px solid var(--border-strong); color: var(--text-primary);
