@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>实况工坊 · 在线视频转实况</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/umd/ffmpeg.min.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="live-ring" aria-hidden="true"></span>
+        <span class="brand-title">实况工坊</span>
+        <span class="privacy-tag">纯本地处理 · 视频不上传</span>
+      </div>
+
+      <div class="file-pill">
+        <span class="file-name" id="videoNameLabel">未选择视频</span>
+        <span class="file-meta mono" id="videoMetaLabel"></span>
+        <button class="btn btn-ghost btn-sm" id="btnPickVideoTop" type="button">选择视频</button>
+      </div>
+
+      <div class="topbar-actions">
+        <div class="segmented" id="formatSegmented" role="group" aria-label="导出格式">
+          <button type="button" class="seg-btn active" data-format="both">双平台</button>
+          <button type="button" class="seg-btn" data-format="apple">苹果 JPG+MOV</button>
+          <button type="button" class="seg-btn" data-format="android">安卓动态 JPG</button>
+        </div>
+        <button class="btn btn-primary" id="btnExport" type="button" disabled>
+          <span id="btnExportText">生成实况</span>
+        </button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="stage-pane">
+        <div class="dropzone" id="dropzone">
+          <div class="dropzone-inner">
+            <div class="dropzone-ring"></div>
+            <h1>在线视频转实况照片</h1>
+            <p>支持任意时长区间裁剪（不限 3 秒），自由指定视频帧或本地图片作为封面</p>
+            <div class="dropzone-actions">
+              <button class="btn btn-primary" id="btnPickVideoEmpty" type="button">选择视频文件</button>
+              <span class="dropzone-hint">或直接将 MP4 / MOV / WebM 拖入窗口 · 全程浏览器本地完成</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="player-area hidden" id="playerArea">
+          <div class="video-frame-wrap">
+            <video id="videoPlayer" playsinline preload="auto"></video>
+            <div class="live-badge hidden" id="liveBadge">
+              <span class="live-dot"></span> 实况预览中
+            </div>
+            <button class="btn-hold-live" id="btnHoldLive" type="button">按住模拟实况</button>
+          </div>
+
+          <div class="transport-bar">
+            <div class="transport-left">
+              <button class="btn btn-icon" id="btnPlayPause" type="button" title="播放 / 暂停 (Space)">▶</button>
+              <button class="btn btn-ghost btn-sm" id="btnPrevFrame" type="button">−1帧</button>
+              <button class="btn btn-ghost btn-sm" id="btnNextFrame" type="button">+1帧</button>
+              <span class="timecode mono" id="timecodeDisplay">00:00.00 / 00:00.00</span>
+            </div>
+            <div class="transport-right">
+              <button class="btn btn-ghost btn-sm" id="btnSetStart" type="button">设为起点 [I]</button>
+              <button class="btn btn-ghost btn-sm" id="btnSetEnd" type="button">设为终点 [O]</button>
+              <button class="btn btn-teal btn-sm" id="btnSetCoverFrame" type="button">设为封面帧 [C]</button>
+            </div>
+          </div>
+
+          <div class="timeline-card">
+            <div class="timeline-header">
+              <div class="timeline-legend">
+                <span class="legend-item"><i class="swatch swatch-range"></i>实况片段</span>
+                <span class="legend-item"><i class="swatch swatch-cover"></i>封面帧位置</span>
+              </div>
+              <div class="quick-presets">
+                <span class="preset-label">快速设时长:</span>
+                <button type="button" class="preset-btn" data-dur="3">3s</button>
+                <button type="button" class="preset-btn" data-dur="5">5s</button>
+                <button type="button" class="preset-btn" data-dur="10">10s</button>
+                <button type="button" class="preset-btn" data-dur="15">15s</button>
+                <button type="button" class="preset-btn" data-dur="30">30s</button>
+                <button type="button" class="preset-btn" data-dur="all">全片</button>
+              </div>
+            </div>
+
+            <div class="timeline-track" id="timelineTrack">
+              <div class="timeline-bg"></div>
+              <div class="timeline-selection" id="timelineSelection">
+                <div class="handle handle-left" id="handleLeft"></div>
+                <div class="handle handle-right" id="handleRight"></div>
+              </div>
+              <div class="cover-pin" id="coverPin">
+                <div class="cover-pin-head">封面</div>
+              </div>
+              <div class="playhead" id="playhead"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <aside class="inspector-pane">
+        <section class="panel-section">
+          <div class="section-head">
+            <h2>实况时长区间</h2>
+            <span class="duration-pill mono" id="segmentDurationBadge">0.00 s</span>
+          </div>
+          <div class="grid-2">
+            <label class="field">
+              <span>开始时间 (秒)</span>
+              <input type="number" id="inputStart" class="mono" min="0" step="0.05" value="0" />
+            </label>
+            <label class="field">
+              <span>结束时间 (秒)</span>
+              <input type="number" id="inputEnd" class="mono" min="0.1" step="0.05" value="3" />
+            </label>
+          </div>
+          <label class="checkbox-row">
+            <input type="checkbox" id="chkLoopSegment" checked />
+            <span>预览时仅循环播放选中片段</span>
+          </label>
+        </section>
+
+        <section class="panel-section">
+          <div class="section-head">
+            <h2>实况封面</h2>
+            <div class="segmented segmented-sm" id="coverModeSegmented">
+              <button type="button" class="seg-btn active" data-mode="video_frame">视频选帧</button>
+              <button type="button" class="seg-btn" data-mode="custom_image">自定义图片</button>
+            </div>
+          </div>
+
+          <div class="cover-preview-box">
+            <img id="coverPreviewImg" alt="封面预览" class="hidden" />
+            <div class="cover-placeholder" id="coverPlaceholder">选择视频后自动截取封面</div>
+            <span class="cover-time-tag mono hidden" id="coverTimeTag">0.00 s</span>
+          </div>
+
+          <div id="coverVideoControls" class="cover-controls">
+            <button class="btn btn-ghost btn-sm" id="btnUseCurrentFrame" type="button">截取当前画面为封面</button>
+            <button class="btn btn-ghost btn-sm" id="btnJumpToCover" type="button">跳转到封面帧</button>
+          </div>
+
+          <div id="coverCustomControls" class="cover-controls hidden">
+            <button class="btn btn-ghost btn-sm" id="btnPickCoverImage" type="button">选择本地图片</button>
+            <select id="selectCoverFit" aria-label="封面适配模式">
+              <option value="cover">自适应裁切填充</option>
+              <option value="contain">保留完整比例(黑边)</option>
+              <option value="original">保持图片原尺寸</option>
+            </select>
+          </div>
+        </section>
+
+        <section class="panel-section">
+          <div class="section-head">
+            <h2>导出设置</h2>
+          </div>
+
+          <div class="grid-2">
+            <label class="field">
+              <span>声音</span>
+              <select id="selectAudio">
+                <option value="1" selected>保留原声</option>
+                <option value="0">静音</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>分辨率</span>
+              <select id="selectResolution">
+                <option value="" selected>原画质</option>
+                <option value="1080">1080p</option>
+                <option value="720">720p</option>
+              </select>
+            </label>
+          </div>
+
+          <label class="field">
+            <span>输出文件名</span>
+            <input type="text" id="inputOutputName" value="IMG_LivePhoto" placeholder="IMG_LivePhoto" />
+          </label>
+        </section>
+
+        <!-- Progress -->
+        <section class="panel-section hidden" id="progressSection">
+          <div class="section-head">
+            <h2 id="progressTitle">正在处理...</h2>
+            <span class="mono" id="progressPct">0%</span>
+          </div>
+          <div class="progress-bar-bg">
+            <div class="progress-bar-fill" id="progressBarFill"></div>
+          </div>
+        </section>
+
+        <!-- Download Result -->
+        <section class="panel-section result-section hidden" id="resultSection">
+          <div class="section-head">
+            <h2>生成完成（点击下载）</h2>
+          </div>
+          <ul class="result-list" id="resultList"></ul>
+        </section>
+      </aside>
+    </main>
+  </div>
+
+  <input type="file" id="videoFileInput" accept="video/*" class="hidden" />
+  <input type="file" id="coverFileInput" accept="image/*" class="hidden" />
+  <div class="toast hidden" id="toast"></div>
+
+  <script src="./metadata.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>
