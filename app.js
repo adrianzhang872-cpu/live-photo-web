@@ -503,30 +503,74 @@
     else if (e.key.toLowerCase() === "c") setCurrentAsCover();
   });
 
-  // FFmpeg.wasm loader (single-threaded core, no COOP/COEP required)
-  async function fetchBlobURL(url, mime) {
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`加载引擎资源失败: ${url}`);
-    const buf = await res.arrayBuffer();
-    return URL.createObjectURL(new Blob([buf], { type: mime }));
+  // FFmpeg.wasm loader (same-origin worker + multi-CDN fallback + real streaming progress)
+  async function fetchBlobURLWithProgress(urls, mime, labelPrefix) {
+    let lastErr = null;
+    for (const url of urls) {
+      try {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const total = parseInt(res.headers.get("content-length") || "0", 10);
+        if (!res.body || !res.body.getReader) {
+          const buf = await res.arrayBuffer();
+          return URL.createObjectURL(new Blob([buf], { type: mime }));
+        }
+        const reader = res.body.getReader();
+        const chunks = [];
+        let received = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value);
+          received += value.byteLength;
+          if (total > 0) {
+            const mbNow = (received / 1048576).toFixed(1);
+            const mbTot = (total / 1048576).toFixed(1);
+            setProgress(5 + (received / total) * 15, `${labelPrefix} ${mbNow}/${mbTot} MB`);
+          } else {
+            const mbNow = (received / 1048576).toFixed(1);
+            setProgress(12, `${labelPrefix} ${mbNow} MB...`);
+          }
+        }
+        return URL.createObjectURL(new Blob(chunks, { type: mime }));
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    throw new Error(`引擎下载失败 (${lastErr?.message || "网络超时"})`);
   }
 
   async function ensureFFmpeg() {
     if (state.ffmpegLoaded && state.ffmpeg) return state.ffmpeg;
     if (!window.FFmpegWASM || !window.FFmpegWASM.FFmpeg) {
-      throw new Error("转码组件未加载，请检查网络连接");
+      throw new Error("转码组件未加载，请刷新页面重试");
     }
-    setProgress(5, "首次加载转码引擎 (~30MB)...");
+    setProgress(5, "正在连接转码引擎...");
     const ffmpeg = new window.FFmpegWASM.FFmpeg();
     ffmpeg.on("progress", ({ progress }) => {
-      const pct = 20 + Math.min(70, Math.max(0, progress * 70));
-      setProgress(pct, "正在本地转码实况视频...");
+      const pct = 30 + Math.min(60, Math.max(0, progress * 60));
+      setProgress(pct, "正在本地处理实况视频...");
     });
-    const coreBase = "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd";
-    await ffmpeg.load({
-      coreURL: await fetchBlobURL(`${coreBase}/ffmpeg-core.js`, "text/javascript"),
-      wasmURL: await fetchBlobURL(`${coreBase}/ffmpeg-core.wasm`, "application/wasm"),
-    });
+
+    const coreBases = [
+      "https://fastly.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd",
+      "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd",
+      "https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd",
+    ];
+    const coreURL = await fetchBlobURLWithProgress(
+      coreBases.map((b) => `${b}/ffmpeg-core.js`),
+      "text/javascript",
+      "下载引擎脚本"
+    );
+    const wasmURL = await fetchBlobURLWithProgress(
+      coreBases.map((b) => `${b}/ffmpeg-core.wasm`),
+      "application/wasm",
+      "下载转码核心"
+    );
+    const classWorkerURL = new URL("./vendor/814.ffmpeg.js", window.location.href).href;
+
+    setProgress(22, "正在初始化本地转码核心...");
+    await ffmpeg.load({ coreURL, wasmURL, classWorkerURL });
     state.ffmpeg = ffmpeg;
     state.ffmpegLoaded = true;
     return ffmpeg;
