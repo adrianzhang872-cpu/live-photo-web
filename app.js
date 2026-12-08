@@ -58,8 +58,15 @@
   const selectResolution = $("selectResolution");
   const inputOutputName = $("inputOutputName");
 
+  selectResolution.addEventListener("change", () => {
+    if (selectResolution.value) {
+      selectSpeedMode.value = "precise";
+    }
+  });
   selectSpeedMode.addEventListener("change", () => {
-    selectResolution.disabled = selectSpeedMode.value === "fast";
+    if (selectSpeedMode.value === "fast") {
+      selectResolution.value = "";
+    }
   });
 
   const progressSection = $("progressSection");
@@ -562,6 +569,7 @@
       const ffmpeg = await ensureFFmpeg();
       setProgress(15, "正在准备封面与视频数据...");
 
+      const t0 = performance.now();
       const safeName = (inputOutputName.value.trim() || "IMG_LivePhoto").replace(/[\\/:*?"<>|]+/g, "_");
       const speedMode = selectSpeedMode.value; // 'fast' | 'precise'
       const maxH = speedMode === "precise" && selectResolution.value ? parseInt(selectResolution.value, 10) : 0;
@@ -583,10 +591,12 @@
 
       const inputExt = (state.videoFile.name.split(".").pop() || "mp4").toLowerCase();
       const inName = `input.${inputExt}`;
+      setProgress(18, "正在读入视频到浏览器内存...");
       const videoBytes = new Uint8Array(await state.videoFile.arrayBuffer());
       await ffmpeg.writeFile(inName, videoBytes);
 
       const dur = Math.max(0.1, state.endTime - state.startTime);
+      let usedFastCopy = false;
 
       const runPreciseEncode = async (forceMaxH = 0) => {
         const effMaxH = forceMaxH || maxH;
@@ -595,6 +605,8 @@
           "-ss", state.startTime.toFixed(3),
           "-i", inName,
           "-t", dur.toFixed(3),
+          "-map", "0:v:0",
+          "-sn", "-dn",
           "-vf", vf,
           "-c:v", "libx264",
           "-preset", "ultrafast",
@@ -602,31 +614,53 @@
           "-pix_fmt", "yuv420p",
         ];
         if (keepAudio) {
-          args.push("-c:a", "aac", "-b:a", "128k");
+          args.push("-map", "0:a:0?", "-c:a", "aac", "-b:a", "128k");
         } else {
           args.push("-an");
         }
         args.push("-movflags", "+faststart", "out.mp4");
-        setProgress(25, "正在重编码实况视频...");
+        setProgress(28, "正在重编码实况视频...");
         await ffmpeg.exec(args);
       };
 
       if (speedMode === "fast") {
-        setProgress(35, "极速无损切分视频流中...");
+        setProgress(45, "极速无损切分视频流中...");
+        // Only map primary video + optional primary audio; drop iPhone MOV timecode/metadata tracks so -c copy succeeds!
         const fastArgs = [
           "-ss", state.startTime.toFixed(3),
           "-i", inName,
           "-t", dur.toFixed(3),
+          "-map", "0:v:0",
+          "-sn", "-dn",
           "-c:v", "copy",
         ];
         if (keepAudio) {
-          fastArgs.push("-c:a", "copy");
+          fastArgs.push("-map", "0:a:0?", "-c:a", "copy");
         } else {
           fastArgs.push("-an");
         }
         fastArgs.push("-movflags", "+faststart", "-avoid_negative_ts", "make_zero", "out.mp4");
 
-        const exitCode = await ffmpeg.exec(fastArgs);
+        let exitCode = await ffmpeg.exec(fastArgs);
+        // If audio codec wasn't MP4-compatible (e.g. PCM), retry keeping video copy + AAC audio
+        if (exitCode !== 0 && keepAudio) {
+          const fastVideoOnlyAudioAac = [
+            "-ss", state.startTime.toFixed(3),
+            "-i", inName,
+            "-t", dur.toFixed(3),
+            "-map", "0:v:0",
+            "-map", "0:a:0?",
+            "-sn", "-dn",
+            "-c:v", "copy",
+            "-c:a", "aac",
+            "-b:a", "128k",
+            "-movflags", "+faststart",
+            "-avoid_negative_ts", "make_zero",
+            "out.mp4",
+          ];
+          exitCode = await ffmpeg.exec(fastVideoOnlyAudioAac);
+        }
+
         let okFast = exitCode === 0;
         if (okFast) {
           try {
@@ -636,7 +670,9 @@
             okFast = false;
           }
         }
-        if (!okFast) {
+        if (okFast) {
+          usedFastCopy = true;
+        } else {
           showToast("当前视频编码不支持无损直出，自动切换为 1080p 重编码...", 3000);
           await runPreciseEncode(1080);
         }
@@ -651,6 +687,8 @@
         setProgress(92, "正在封装苹果实况 (JPG + MOV)...");
         await ffmpeg.exec([
           "-i", "out.mp4",
+          "-map", "0:v:0",
+          "-map", "0:a:0?",
           "-c", "copy",
           "-movflags", "+faststart+use_metadata_tags",
           "-metadata", `com.apple.quicktime.content.identifier=${contentId}`,
@@ -687,9 +725,10 @@
       await ffmpeg.deleteFile(inName);
       await ffmpeg.deleteFile("out.mp4");
 
-      setProgress(100, "完成！");
+      const elapsed = ((performance.now() - t0) / 1000).toFixed(1);
+      setProgress(100, `完成（耗时 ${elapsed}s）`);
       resultSection.classList.remove("hidden");
-      showToast("实况照片生成成功，点击右侧按钮保存！");
+      showToast(`${usedFastCopy ? "极速无损直出" : "重编码"}成功，耗时 ${elapsed}s！`);
     } catch (err) {
       showToast(`生成失败: ${err.message}`, 4000);
     } finally {
